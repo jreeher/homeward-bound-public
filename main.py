@@ -13,6 +13,11 @@ running for WDT_TIMEOUT_MS, and the board also resets itself if it hasn't
 managed a successful report for NO_REPORT_RESET_S (e.g. a network stack that
 is stuck but not crashed). After either reset, boot.py runs as normal.
 
+Update check (added Dec 2026): besides the check boot.py does at startup,
+the board checks the OTA manifest every OTA_CHECK_INTERVAL_S while running.
+If a newer version is there, ota_updater downloads it and resets the board,
+so a fix pushed to GitHub arrives within a day without unplugging it.
+
 Note: once started, the ESP32 watchdog can't be stopped. If you stop this
 script in Thonny, the board will reset itself within WDT_TIMEOUT_MS.
 """
@@ -36,6 +41,7 @@ ERROR_LOG_FILE = "error_log.txt"
 WDT_TIMEOUT_MS = 180000
 NO_REPORT_RESET_S = 1800    # reset if no report has succeeded for 30 min
 STARTUP_WIFI_RETRY_S = 30   # wait this long before rebooting if Wi-Fi is down at startup
+OTA_CHECK_INTERVAL_S = 86400  # check GitHub for a newer main.py once a day
 
 wdt = None  # created in main()
 
@@ -85,6 +91,25 @@ def ensure_wifi():
     except Exception as e:
         log_error("wifi reconnect failed: " + str(e))
         return False
+
+
+def check_for_ota_update():
+    """Same check boot.py runs at startup. If there's a newer version,
+    ota_updater swaps in the new main.py and resets the board (it never
+    returns in that case). The fetches have 10-15 s timeouts, far inside
+    the watchdog timeout."""
+    manifest_url = getattr(config, "OTA_MANIFEST_URL", None)
+    if not manifest_url:
+        return
+    if not ensure_wifi():
+        return
+    try:
+        import ota_updater
+        feed()
+        ota_updater.check_and_apply(manifest_url)
+    except Exception as e:
+        log_error("OTA check failed: " + str(e))
+    feed()
 
 
 def read_hall_sensor():
@@ -142,6 +167,7 @@ def main():
     last_state = None
     last_heartbeat = 0
     last_success_ms = time.ticks_ms()
+    last_ota_check_ms = time.ticks_ms()  # boot.py just checked
 
     print("Monitoring started...")
 
@@ -169,6 +195,11 @@ def main():
                     last_success_ms = time.ticks_ms()
                 # if it failed, last_state stays unchanged so a real state
                 # change keeps retrying to report next loop
+
+            if time.ticks_diff(time.ticks_ms(), last_ota_check_ms) > OTA_CHECK_INTERVAL_S * 1000:
+                last_ota_check_ms = time.ticks_ms()
+                gc.collect()
+                check_for_ota_update()
 
             gc.collect()
             sleep_fed(POLL_INTERVAL_S)
