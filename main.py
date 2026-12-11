@@ -18,6 +18,12 @@ the board checks the OTA manifest every OTA_CHECK_INTERVAL_S while running.
 If a newer version is there, ota_updater downloads it and resets the board,
 so a fix pushed to GitHub arrives within a day without unplugging it.
 
+Startup report (added Dec 2026): every report includes the code version
+(from version.txt, which ota_updater writes), and the first successful report
+after each boot also says why the board restarted. The backend sends a
+Telegram message for that first report, so an OTA update (or a watchdog
+restart) shows up without needing Thonny.
+
 Note: once started, the ESP32 watchdog can't be stopped. If you stop this
 script in Thonny, the board will reset itself within WDT_TIMEOUT_MS.
 """
@@ -93,6 +99,38 @@ def ensure_wifi():
         return False
 
 
+def read_version():
+    try:
+        with open("version.txt") as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+
+def get_reset_reason():
+    """Why the board last restarted, as a short code for the backend."""
+    try:
+        cause = machine.reset_cause()
+    except Exception:
+        return "unknown"
+    names = (
+        ("PWRON_RESET", "power_on"),
+        ("HARD_RESET", "hard_reset"),
+        ("WDT_RESET", "watchdog"),
+        ("DEEPSLEEP_RESET", "deep_sleep"),
+        ("SOFT_RESET", "software"),
+    )
+    for attr, label in names:
+        if cause == getattr(machine, attr, object()):
+            return label
+    return "unknown"
+
+
+CODE_VERSION = read_version()
+BOOT_REASON = get_reset_reason()
+boot_reported = False
+
+
 def check_for_ota_update():
     """Same check boot.py runs at startup. If there's a newer version,
     ota_updater swaps in the new main.py and resets the board (it never
@@ -119,6 +157,7 @@ def read_hall_sensor():
 
 
 def report_status(state):
+    global boot_reported
     if not ensure_wifi():
         return False
 
@@ -128,7 +167,10 @@ def report_status(state):
         "timestamp": time.time(),
         "wifi_rssi": wlan.status("rssi") if hasattr(wlan, "status") else None,
         "free_mem": gc.mem_free(),
+        "version": CODE_VERSION,
     }
+    if not boot_reported:
+        payload["boot_reason"] = BOOT_REASON
 
     try:
         resp = urequests.post(
@@ -141,6 +183,8 @@ def report_status(state):
             timeout=10,
         )
         ok = resp.status_code == 200
+        if ok:
+            boot_reported = True
         if not ok:
             log_error("status report got HTTP {}: {}".format(resp.status_code, resp.text))
         resp.close()
