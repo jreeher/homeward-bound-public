@@ -6,6 +6,15 @@ and reports state to the Railway backend. Railway now owns the alert
 decision — including the "only alert if open after 9pm" logic — so this
 device no longer talks to Telegram directly and no longer needs to track
 local time.
+
+Watchdog (added Dec 2026): the board once froze for weeks until it was
+unplugged. A hardware watchdog now resets the board if the main loop stops
+running for WDT_TIMEOUT_MS, and the board also resets itself if it hasn't
+managed a successful report for NO_REPORT_RESET_S (e.g. a network stack that
+is stuck but not crashed). After either reset, boot.py runs as normal.
+
+Note: once started, the ESP32 watchdog can't be stopped. If you stop this
+script in Thonny, the board will reset itself within WDT_TIMEOUT_MS.
 """
 
 import machine
@@ -22,9 +31,31 @@ POLL_INTERVAL_S = 60        # matches original CHECK_INTERVAL
 HEARTBEAT_INTERVAL_S = 300  # send a status ping even with no change, every 5 min
 ERROR_LOG_FILE = "error_log.txt"
 
+# Longest stretch without a feed is one Wi-Fi connect call plus one HTTP post
+# (10 s timeout, plus DNS), well under a minute. 3 minutes leaves lots of room.
+WDT_TIMEOUT_MS = 180000
+NO_REPORT_RESET_S = 1800    # reset if no report has succeeded for 30 min
+STARTUP_WIFI_RETRY_S = 30   # wait this long before rebooting if Wi-Fi is down at startup
+
+wdt = None  # created in main()
+
 # Same pin config and polarity as the original: value() == 0 means open.
 hall_sensor = Pin(HALL_SENSOR_PIN, Pin.IN, Pin.PULL_DOWN)
 wlan = network.WLAN(network.STA_IF)
+
+
+def feed():
+    if wdt is not None:
+        wdt.feed()
+
+
+def sleep_fed(seconds):
+    """time.sleep that keeps feeding the watchdog."""
+    end = time.ticks_add(time.ticks_ms(), int(seconds * 1000))
+    while time.ticks_diff(end, time.ticks_ms()) > 0:
+        feed()
+        time.sleep(1)
+    feed()
 
 
 def log_error(msg):
@@ -47,6 +78,7 @@ def ensure_wifi():
             if time.time() - start > 15:
                 log_error("wifi reconnect timed out")
                 return False
+            feed()
             time.sleep(0.5)
         print("WiFi connected:", wlan.ifconfig())
         return True
@@ -94,19 +126,33 @@ def report_status(state):
 
 
 def main():
+    global wdt
     print("Garage Door Sensor Starting...")
 
+    wdt = machine.WDT(timeout=WDT_TIMEOUT_MS)
+    feed()
+
     if not ensure_wifi():
-        log_error("Cannot proceed without WiFi connection")
-        return
+        # e.g. after a power cut the router can come up slower than the
+        # board: reboot and try again rather than sitting idle forever
+        log_error("Cannot proceed without WiFi connection, rebooting in {}s".format(STARTUP_WIFI_RETRY_S))
+        sleep_fed(STARTUP_WIFI_RETRY_S)
+        machine.reset()
 
     last_state = None
     last_heartbeat = 0
+    last_success_ms = time.ticks_ms()
 
     print("Monitoring started...")
 
     while True:
+        if time.ticks_diff(time.ticks_ms(), last_success_ms) > NO_REPORT_RESET_S * 1000:
+            log_error("no successful report for {}s, rebooting".format(NO_REPORT_RESET_S))
+            time.sleep(1)
+            machine.reset()
+
         try:
+            feed()
             is_open = read_hall_sensor()
             state = "open" if is_open else "closed"
             print("Door state:", state)
@@ -120,15 +166,16 @@ def main():
                 if success:
                     last_state = state
                     last_heartbeat = now
+                    last_success_ms = time.ticks_ms()
                 # if it failed, last_state stays unchanged so a real state
                 # change keeps retrying to report next loop
 
             gc.collect()
-            time.sleep(POLL_INTERVAL_S)
+            sleep_fed(POLL_INTERVAL_S)
 
         except Exception as e:
             log_error("main loop error: " + str(e))
-            time.sleep(POLL_INTERVAL_S)
+            sleep_fed(POLL_INTERVAL_S)
 
 
 if __name__ == "__main__":
